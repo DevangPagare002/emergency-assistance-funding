@@ -13,6 +13,7 @@ dev = [
 ]
 
 [project.scripts]
+funding-demo = "assistance_funding.demo:main"
 funding-server = "assistance_funding.server:main"
 seed-db = "assistance_funding.seed:main"
 
