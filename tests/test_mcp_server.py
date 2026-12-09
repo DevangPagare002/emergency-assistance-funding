@@ -4,15 +4,17 @@ import json
 import os
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime
 from tempfile import TemporaryFile
 
 import pytest
 from jsonschema import Draft202012Validator
 from mcp.types import INVALID_PARAMS, Tool
 
-SERVER_ARGS = ["-m", "assistance_funding.server", "--db"]
+from assistance_funding.db import open_database, write_transaction
+from assistance_funding.stdio_client import SERVER_ARGS, connect_staff
+
 READ_TOOLS = {
     "list_participants", "list_funds", "list_requests", "get_request", "get_fund_summary",
 }
@@ -20,62 +22,11 @@ WRITE_TOOLS = {"create_request", "approve_request", "reject_request", "record_pa
 FAILURE = {"error": {"code": "INVALID_INPUT", "message": "Example failure."}}
 
 
-class StdioPeer:
-    """Small JSON-RPC peer with independent checks of the raw stdio stream."""
-
-    def __init__(self, process: subprocess.Popen[str], reader: ThreadPoolExecutor):
-        assert process.stdin is not None
-        assert process.stdout is not None
-        self.stdin = process.stdin
-        self.stdout = process.stdout
-        self.reader = reader
-        self.request_id = 0
-
-    def send(self, message):
-        self.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
-        self.stdin.flush()
-
-    def request(self, method, params=None):
-        self.request_id += 1
-        self.send({"id": self.request_id, "method": method, "params": params or {}})
-        line = self.reader.submit(self.stdout.readline).result(timeout=10)
-        assert line, f"Server closed stdout while handling {method}"
-        envelope = json.loads(line)
-        assert envelope["jsonrpc"] == "2.0"
-        assert envelope["id"] == self.request_id
-        return envelope
-
-    def call_tool(self, name, arguments):
-        return self.request("tools/call", {"name": name, "arguments": arguments})["result"]
-
-
 @contextmanager
 def staff_session(database_path, staff_id):
-    environment = {**os.environ, "FUNDING_STAFF_ID": staff_id}
-    with TemporaryFile(mode="w+", encoding="utf-8") as stderr, ThreadPoolExecutor(1) as reader:
-        with subprocess.Popen(
-            [sys.executable, *SERVER_ARGS, str(database_path)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
-            env=environment, encoding="utf-8",
-        ) as process:
-            peer = StdioPeer(process, reader)
-            try:
-                info = peer.request("initialize", {
-                    "protocolVersion": "2025-11-25", "capabilities": {},
-                    "clientInfo": {"name": "funding-wire-test", "version": "1"},
-                })["result"]
-                assert info["protocolVersion"] == "2025-11-25"
-                peer.send({"method": "notifications/initialized"})
-                yield peer
-            finally:
-                peer.stdin.close()
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
-            assert process.returncode == 0
-            assert peer.stdout.read() == ""
+    with TemporaryFile(mode="w+", encoding="utf-8") as stderr:
+        with connect_staff(database_path, staff_id, stderr=stderr) as client:
+            yield client
         stderr.seek(0)
         assert "Starting funding MCP server over stdio" in stderr.read()
 
@@ -220,6 +171,175 @@ def test_a10_structured_validation_and_protocol_errors(database_path):
         assert success(worker, schemas, "list_requests") == {"requests": []}
         unknown = worker.request("tools/call", {"name": "unknown_tool", "arguments": {}})
         assert unknown["error"]["code"] == INVALID_PARAMS
+
+
+def add_staff(database_path, identities):
+    with open_database(database_path) as connection, write_transaction(connection):
+        connection.executemany(
+            "INSERT INTO staff (id, nonprofit_id, name, role) VALUES (?, ?, ?, ?)",
+            [(staff_id, "community-bridge", staff_id, role) for staff_id, role in identities],
+        )
+
+
+def test_a6_a8_stdio_permissions_and_filtered_discovery(database_path):
+    add_staff(database_path, [("bridge-case-alt", "case_worker")])
+    submission = {
+        "participant_id": "bridge-maya", "fund_id": "bridge-housing",
+        "purpose": "Rent", "amount_cents": 30_000, "retry_key": "rent",
+    }
+    with staff_session(database_path, "harbor-case") as outsider:
+        schemas = discover(outsider)
+        foreign = success(outsider, schemas, "create_request", **{
+            **submission, "participant_id": "harbor-lee", "fund_id": "harbor-utilities",
+        })["request"]
+        foreign_fund = success(outsider, schemas, "get_fund_summary", fund_id=foreign["fund_id"])
+
+    with staff_session(database_path, "bridge-case-alt") as alt:
+        schemas = discover(alt)
+        transport = success(alt, schemas, "create_request", **{
+            **submission, "participant_id": "bridge-noah", "fund_id": "bridge-transport",
+        })["request"]
+
+    with staff_session(database_path, "bridge-case") as worker, \
+         staff_session(database_path, "bridge-manager") as manager, \
+         staff_session(database_path, "bridge-finance") as finance:
+        schemas = discover(worker)
+        local = success(worker, schemas, "create_request", **submission)["request"]
+        request_id = local["id"]
+        fund_before = success(worker, schemas, "get_fund_summary", fund_id=local["fund_id"])
+
+        for client, denied in (
+            (worker, ("approve_request", "reject_request", "record_payment")),
+            (manager, ("create_request", "record_payment")),
+            (finance, ("create_request", "approve_request", "reject_request")),
+        ):
+            for tool in denied:
+                arguments = submission if tool == "create_request" else {"request_id": request_id}
+                failure(client, tool, "FORBIDDEN", **arguments)
+            rows = success(client, schemas, "list_requests")["requests"]
+            assert rows == sorted([local, transport], key=lambda row: row["id"])
+
+        for client, tool in (
+            (worker, "get_request"), (manager, "approve_request"),
+            (manager, "reject_request"), (finance, "record_payment"),
+        ):
+            assert failure(client, tool, "NOT_FOUND", request_id=foreign["id"]) == failure(
+                client, tool, "NOT_FOUND", request_id="unknown"
+            )
+        assert failure(worker, "get_fund_summary", "NOT_FOUND", fund_id=foreign["fund_id"]) == failure(
+            worker, "get_fund_summary", "NOT_FOUND", fund_id="unknown"
+        )
+        for field in ("fund_id", "participant_id"):
+            assert failure(worker, "create_request", "NOT_FOUND", **{
+                **submission, field: foreign[field],
+            }) == failure(worker, "create_request", "NOT_FOUND", **{
+                **submission, field: "unknown",
+            })
+        for invalid in ({"purpose": " \t "}, {"amount_cents": -1}, {"role": "program_manager"}):
+            failure(worker, "create_request", "INVALID_INPUT", **{**submission, **invalid})
+        assert success(worker, schemas, "get_fund_summary", fund_id=local["fund_id"]) == fund_before
+        assert success(worker, schemas, "get_request", request_id=request_id) == local
+
+        approved = success(manager, schemas, "approve_request", request_id=request_id)["request"]
+        assert success(manager, schemas, "list_requests", status="Pending")["requests"] == [transport]
+        filters = {
+            "status": "Approved", "participant_id": local["participant_id"],
+            "fund_id": local["fund_id"], "submitted_by_staff_id": local["submitted_by_staff_id"],
+        }
+        for key, value in filters.items():
+            assert success(finance, schemas, "list_requests", **{key: value})["requests"] == [approved]
+        assert success(finance, schemas, "list_requests", **filters)["requests"] == [approved]
+        assert success(finance, schemas, "list_requests", **{
+            **filters, "status": "Rejected",
+        })["requests"] == []
+        for key, value in (
+            ("participant_id", "harbor-lee"), ("fund_id", "harbor-utilities"),
+            ("submitted_by_staff_id", "harbor-case"),
+        ):
+            assert failure(finance, "list_requests", "NOT_FOUND", **{key: value}) == failure(
+                finance, "list_requests", "NOT_FOUND", **{key: "unknown"}
+            )
+        for invalid in ({"status": "approved"}, {"participant_id": None}, {"nonprofit_id": "harbor-aid"}):
+            failure(finance, "list_requests", "INVALID_INPUT", **invalid)
+
+    with staff_session(database_path, "harbor-case") as outsider:
+        assert success(outsider, schemas, "list_requests")["requests"] == [foreign]
+        assert success(outsider, schemas, "get_fund_summary", fund_id=foreign["fund_id"]) == foreign_fund
+
+
+def test_a9_stdio_audit_fields_survive_restart_failure_and_replay(database_path):
+    add_staff(database_path, [
+        ("bridge-manager-alt", "program_manager"), ("bridge-finance-alt", "finance_staff"),
+    ])
+    submission = {
+        "participant_id": "bridge-maya", "fund_id": "bridge-housing",
+        "purpose": "Rent", "amount_cents": 30_000, "retry_key": "audit-rent",
+    }
+    with staff_session(database_path, "bridge-case") as worker:
+        schemas = discover(worker)
+        pending = success(worker, schemas, "create_request", **submission)["request"]
+        other = success(worker, schemas, "create_request", **{
+            **submission, "retry_key": "audit-reject",
+        })["request"]
+        assert pending["submitted_by_staff_id"] == "bridge-case"
+        assert all(pending[field] is None for field in ("decided_by", "decided_at", "paid_by", "paid_at"))
+
+    request_id = pending["id"]
+    with staff_session(database_path, "bridge-manager") as manager:
+        assert success(manager, schemas, "get_request", request_id=request_id) == pending
+        approved = success(manager, schemas, "approve_request", request_id=request_id)["request"]
+        rejected = success(manager, schemas, "reject_request", request_id=other["id"])["request"]
+        assert approved == {
+            **pending, "status": "Approved", "decided_by": "bridge-manager",
+            "decided_at": approved["decided_at"],
+        }
+        assert rejected == {
+            **other, "status": "Rejected", "decided_by": "bridge-manager",
+            "decided_at": rejected["decided_at"],
+        }
+
+    with open_database(database_path) as connection, write_transaction(connection):
+        connection.execute("""
+            CREATE TRIGGER reject_test_payment AFTER UPDATE OF status ON request
+            WHEN NEW.status = 'Paid'
+            BEGIN SELECT RAISE(ABORT, 'Simulated pre-commit payment failure'); END
+        """)
+    with staff_session(database_path, "bridge-finance") as finance:
+        failure(finance, "record_payment", "INVALID_INPUT", request_id=request_id, paid_by="bridge-finance")
+        failure(finance, "record_payment", "INTERNAL_ERROR", request_id=request_id)
+        assert success(finance, schemas, "get_request", request_id=request_id) == approved
+        assert_fund(
+            success(finance, schemas, "get_fund_summary", fund_id=pending["fund_id"]),
+            committed=30_000, paid=0, available=970_000,
+        )
+        with open_database(database_path) as connection, write_transaction(connection):
+            connection.execute("DROP TRIGGER reject_test_payment")
+        paid = success(finance, schemas, "record_payment", request_id=request_id)["request"]
+        assert paid == {
+            **approved, "status": "Paid", "paid_by": "bridge-finance", "paid_at": paid["paid_at"],
+        }
+
+    times = [pending["created_at"], approved["decided_at"], paid["paid_at"]]
+    assert all(timestamp.endswith("Z") for timestamp in (*times, rejected["decided_at"]))
+    instants = [datetime.fromisoformat(timestamp) for timestamp in times]
+    assert instants == sorted(instants)
+    with staff_session(database_path, "bridge-manager-alt") as manager:
+        assert success(manager, schemas, "approve_request", request_id=request_id) == {
+            "request": paid, "replayed": True,
+        }
+        assert success(manager, schemas, "reject_request", request_id=other["id"]) == {
+            "request": rejected, "replayed": True,
+        }
+    with staff_session(database_path, "bridge-finance-alt") as finance:
+        assert success(finance, schemas, "record_payment", request_id=request_id) == {
+            "request": paid, "replayed": True,
+        }
+        assert success(finance, schemas, "list_requests", status="Paid")["requests"] == [paid]
+        assert success(finance, schemas, "list_requests", status="Rejected")["requests"] == [rejected]
+        assert_fund(
+            success(finance, schemas, "get_fund_summary", fund_id=pending["fund_id"]),
+            committed=0, paid=30_000, available=970_000,
+        )
 
 
 @pytest.mark.parametrize("staff_id", [None, "unknown"])

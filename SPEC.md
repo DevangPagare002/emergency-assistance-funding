@@ -234,6 +234,28 @@ Publish only the success object from the tool table as its `outputSchema`. On su
 
 For AI-assisted work, give each task its requirement IDs, allowed files, contracts, and acceptance checks. Review the diff and run independent checks before accepting it. Preserve three brief examples covering specification, planning or coding, and debugging or verification. Record the prompt excerpt, suggestion, observed evidence, and any genuine correction. Stop at three hours of total active work including AI interactions and specification.
 
+### Significant revisions
+
+- Added `list_requests` with optional exact-match filters (`FUND-01`, `A8`) so fresh manager and finance sessions can find pending and approved queues without out-of-band request IDs.
+- Added staff and UTC timestamp attribution (`FUND-09`, `A9`) so submissions, decisions, and payments record who acted and when and remain unchanged on replay.
+- Separated success-only tool `outputSchema` definitions from structured `isError: true` failure responses (`FUND-07`, `A10`) so MCP clients validate successful replies consistently.
+
+### Requirement, implementation responsibility, and result
+
+| Requirement | Responsible implementation | Verified result |
+| --- | --- | --- |
+| FUND-01 | `queries.py` scopes lookup, filters, and summaries. `server.py` publishes the operations. | A1 and A8 in `test_mcp_server.py` verify discovery, scoped lookups, and filtered queues. |
+| FUND-02 | `validation.py` checks submissions. `service.py` saves Pending requests. | A1 verifies submission over stdio. A2, A4, and A5 in `test_workflow.py` verify state and financial effects. |
+| FUND-03 | `service.py` checks available cents inside the write transaction from `db.py`. | `test_a3_competing_approvals_cannot_overspend` races two $300 approvals on separate connections against $500. One succeeds, one returns `INSUFFICIENT_FUNDS`, and $200 remains. |
+| FUND-04 | `service.py` and `queries.py` move the reserved amount to paid. | A1 verifies payment through MCP. A4 verifies payment at zero available and a safe retry. |
+| FUND-05 | `service.py` resolves creation keys and transition replays. `db.py` rolls back failed writes. | A4 and A5 verify replay, key conflicts, concurrent creation, and rollback. A9 verifies retries preserve audit attribution over stdio. |
+| FUND-06 | `identity.py`, `service.py`, and `queries.py` enforce role and nonprofit scope. | A6 in `test_access.py` and `test_mcp_server.py` verifies denied actions, isolated records, invalid inputs, and startup rejection. |
+| FUND-07 | `server.py` and `mcp_contracts.py` own stdio, schemas, annotations, and structured results. | A1 and A10 verify all nine success shapes and structured errors. The wire tests verify stdout framing and stderr diagnostics. |
+| FUND-08 | `db.py` persists local data. `seed.py` resets fixtures. `demo.py` runs against isolated data. | A7 in `test_storage.py`, `test_mcp_server.py`, and `test_demo.py` verifies reset, reopen, fresh sessions, and the standalone demo. |
+| FUND-09 | `service.py` and `queries.py` write audit fields with each transition. | A9 in `test_workflow.py` checks exact times with an injected clock. The stdio A9 test checks persisted audit fields, injected database failure, and replay under different staff identities. |
+
+All **52 tests passed** with `uv run --locked python -m pytest -q`. The standalone `uv run --locked funding-demo` completed with **30,000 paid, zero committed, and 970,000 available USD cents**. The SDK's async subprocess launcher hit a Windows named-pipe permission error in this workspace. The demo and wire tests use ordinary subprocess pipes and verified the MCP server over stdio with protocol version `2025-11-25`. Setup, reset, launch, demo, and test commands are in [README.md](README.md) and [AGENTS.md](AGENTS.md).
+
 ## 8. Production security note
 
 An HTTP deployment would act as an OAuth protected resource over TLS. Publish protected-resource metadata pointing to the existing authorization provider. Clients obtain an access token for this server and send it as a bearer token. For JWTs, verify signature using the trusted issuer’s keys and allowed algorithms, issuer, audience, expiry and applicable validity window. For opaque tokens, use authenticated introspection and verify active status and intended audience. Map the verified issuer and subject to an active local staff membership. Require both the token’s appropriate scope and the business role and ownership checks in section 5. Reject invalid tokens with HTTP 401 and insufficient permissions with 403. Keep bearer tokens out of logs. [MCP authorization specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization)
