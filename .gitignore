@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+.pytest_cache/
+/pytest-cache-files-*/
+*.py[cod]
+assignment.md
+understanding-*.md
+/spec-history/
+/data/
+/*.sqlite3
+/*.sqlite3-wal
+/*.sqlite3-shm
