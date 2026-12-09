@@ -1,6 +1,4 @@
 import sqlite3
-from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import pytest
 
@@ -19,17 +17,6 @@ INSERT_REQUEST = """
         :decided_by, :decided_at, :paid_by, :paid_at
     )
 """
-
-
-@pytest.fixture
-def database_path():
-    with NamedTemporaryFile(suffix=".sqlite3", delete=False) as file:
-        path = Path(file.name)
-    try:
-        reset_database(path)
-        yield path
-    finally:
-        path.unlink()
 
 
 def insert_request(connection, **overrides):

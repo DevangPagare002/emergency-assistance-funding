@@ -151,6 +151,8 @@ CREATE INDEX request_by_participant ON request(nonprofit_id, participant_id, id)
 
 Publish each row as a discoverable tool with its description, JSON input schema and output schema. In the schema shorthand below, fields marked `?` are optional and all others are required, objects reject additional properties, and arrays may be empty. Enforce these rules at runtime. IDs and retry keys are case-sensitive strings of 1–128 characters without surrounding whitespace. Purpose is a string trimmed to 1–500 characters. Cents are integers from zero through 9,007,199,254,740,991 inclusive, positive for request amounts. Reject booleans, strings, and fractional cents as amounts. Lists use ascending ID order.
 
+Text arguments must encode as UTF-8 and contain no null characters. SQLite’s length checks stop at the first null character.
+
 ```text
 Participant = {id: ID, name: string}
 Fund        = {id: ID, name: string, description: string|null, allocation_cents: cents}
