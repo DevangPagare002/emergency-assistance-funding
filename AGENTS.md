@@ -15,4 +15,6 @@ uv run --locked python -m pytest
 
 Run `uv run --locked seed-db` to replace the records in `data/funding.sqlite3` with two synthetic nonprofits. The command creates the data directory as needed. Use `--db <path>` to reset a different database. The same command is available as `uv run --locked python -m assistance_funding.seed`. Reset deletes existing requests in the selected database.
 
+Configure an MCP client to launch `uv run --locked funding-server` from the project root. Set `FUNDING_STAFF_ID` in the launch environment to `bridge-case`, `bridge-manager`, or `bridge-finance`. Pass `--db <path>` to use a different seeded database. The server reserves stdout for MCP messages and logs to stderr.
+
 Use uv and the project virtual environment for dependencies. Store money as integer USD cents. Use parameterized SQL and explicit atomic writes with SQLite WAL, `isolation_level=None`, and `BEGIN IMMEDIATE`. Reserve stdout for MCP and route logs to stderr. Verify SDK behavior against official documentation or direct tests. Run the applicable checks after each change and report observed results, including failures or unrun checks.
